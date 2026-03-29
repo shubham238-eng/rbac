@@ -1,0 +1,20 @@
+bin/
+*.log
+
+# Binaries
+/server
+/rbac
+
+# BadgerDB data directories
+/data/
+/data-grants/
+
+# Environment variables
+.env
+
+# Go build artifacts
+*.test
+*.out
+
+# macOS
+.DS_Store
