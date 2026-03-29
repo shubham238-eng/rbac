@@ -7,9 +7,9 @@ const (
 
 // BadgerDB – permissions store configuration.
 const (
-	// MemTableSize is the LSM write buffer. Large during seeding; after the DB
-	// is pre-built this can be small since we do almost no writes at runtime.
-	MemTableSize = int64(512 * 1024 * 1024) // 512 MB — balanced for both seeding and serving
+	// MemTableSize is the LSM write buffer. 128 MB is enough for runtime
+	// (almost no writes after seeding). Override with MEMTABLE_SIZE env var.
+	MemTableSize = int64(128 * 1024 * 1024) // 128 MB
 
 	// BlockCacheSize is BadgerDB's internal block cache — keeps hot SST blocks in
 	// Go-managed RAM so reads never wait for an OS page-cache miss (SSD read).
@@ -81,8 +81,9 @@ const (
 	WarmUpSeedCount = 20_000_000
 
 	// WarmUpSeedWorkers is the number of parallel goroutines used during data
-	// generation.
-	WarmUpSeedWorkers = 200
+	// generation. Keep at 2× vCPU count to avoid context-switch overhead.
+	// c6a.large = 2 vCPU → 4 workers; c6i.2xlarge = 8 vCPU → 16 workers.
+	WarmUpSeedWorkers = 4
 )
 
 // S3 backup / restore configuration.

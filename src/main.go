@@ -27,26 +27,52 @@ func main() {
 	}
 	defer s.Close()
 
-	// ── Bootstrap ──────────────────────────────────────────────────────────────
-	// Blocks until the store is fully loaded and caught up with live events.
+	// ── Seed / bootstrap strategy (SEED_SOURCE env var) ──────────────────────
 	//
-	// Sequence (see src/bootstrap/bootstrap.go for full details):
-	//   Phase 1 (parallel):
-	//     a. Stream S3 backup → BadgerDB via s3util.RestoreFromS3
-	//     b. Create per-instance FIFO SQS queue  (<SHARD_ID>-<hex4(ip)>.fifo)
-	//   Phase 2: read snapshot StartTimestamp from S3 metadata + warm block cache
-	//   Phase 3: publish SNS replay request → events from StartTimestamp → now
-	//             land in the FIFO queue in order
-	//   Phase 4: consume FIFO queue until lag < CATCHUP_LAG_SECONDS (default 2 min)
-	//   Phase 5: return QueueConfig — live consumer keeps running; deleted on shutdown
+	//   SEED_SOURCE=local  (default)
+	//     Generates WarmUpSeedCount random grants in-process on first start.
+	//     Subsequent starts find data already present and skip generation.
+	//     No AWS calls — good for local development and load testing.
 	//
-	// Set SNS_TOPIC_ARN="" to skip the SNS replay step (local/dev mode).
-	bootCtx, bootCancel := context.WithCancel(context.Background())
-	defer bootCancel()
+	//   SEED_SOURCE=s3  (production)
+	//     Runs the full bootstrap sequence:
+	//       1. Stream S3 backup → BadgerDB
+	//       2. Create per-instance FIFO SQS queue
+	//       3. SNS replay from snapshot timestamp
+	//       4. Catch-up consumer until lag < CATCHUP_LAG_SECONDS
+	//     Then keeps the queue alive for live event consumption.
+	//
+	var liveCancel context.CancelFunc
+	var queueCfg *sqsutil.QueueConfig
 
-	queueCfg, err := bootstrap.Run(bootCtx, s, bootstrap.Options{})
-	if err != nil {
-		log.Fatalf("bootstrap failed: %v", err)
+	switch src := seedSource(); src {
+	case "s3":
+		bootCtx, bootCancel := context.WithCancel(context.Background())
+		defer bootCancel()
+
+		queueCfg, err = bootstrap.Run(bootCtx, s, bootstrap.Options{})
+		if err != nil {
+			log.Fatalf("bootstrap failed: %v", err)
+		}
+
+		// Start live consumer on the same FIFO queue.
+		sqsClient, sqsErr := sqsutil.NewClient(context.Background())
+		if sqsErr != nil {
+			log.Fatalf("failed to create SQS client: %v", sqsErr)
+		}
+		var liveCtx context.Context
+		liveCtx, liveCancel = context.WithCancel(context.Background())
+		go queue.NewConsumer(sqsClient, queueCfg.URL, s).Start(liveCtx)
+		log.Printf("live consumer started — queue: %s", queueCfg.Name)
+
+	default: // "local" or unset
+		if src != "local" {
+			log.Printf("[warn] unknown SEED_SOURCE=%q — falling back to local", src)
+		}
+		// Generates data when empty; warms block cache on every start.
+		if err := s.WarmUp(config.WarmUpSeedCount, config.WarmUpSeedWorkers); err != nil {
+			log.Fatalf("store warm-up failed: %v", err)
+		}
 	}
 	log.Println("━━━ STORE READY — safe to serve traffic ━━━")
 
@@ -66,19 +92,6 @@ func main() {
 	defer nsCancel()
 	go nsMapper.Start(nsCtx, time.Duration(config.NamespaceRefreshInterval)*time.Second)
 	log.Printf("namespace mapper ready (%d namespaces)", nsMapper.Len())
-
-	// ── Live SQS consumer ──────────────────────────────────────────────────────
-	// Re-use the same FIFO queue that bootstrap used for catch-up. After catch-up
-	// the queue continues receiving live events; this consumer processes them.
-	sqsClient, err := sqsutil.NewClient(context.Background())
-	if err != nil {
-		log.Fatalf("failed to create SQS client: %v", err)
-	}
-	liveConsumer := queue.NewConsumer(sqsClient, queueCfg.URL, s)
-	liveCtx, liveCancel := context.WithCancel(context.Background())
-	defer liveCancel()
-	go liveConsumer.Start(liveCtx)
-	log.Printf("live consumer started — queue: %s", queueCfg.Name)
 
 	// ── Gin router ─────────────────────────────────────────────────────────────
 	r := router.Setup(s)
@@ -116,8 +129,10 @@ func main() {
 	<-quit
 	log.Println("shutting down…")
 
-	// Stop live consumer before closing the queue.
-	liveCancel()
+	// Stop live consumer (only running in s3 mode).
+	if liveCancel != nil {
+		liveCancel()
+	}
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -126,12 +141,14 @@ func main() {
 	}
 	log.Println("server stopped")
 
-	// Delete the per-instance FIFO queue now that the server is fully shut down.
-	log.Printf("deleting SQS queue %s…", queueCfg.Name)
-	if err := sqsutil.DeleteQueue(context.Background(), queueCfg.URL); err != nil {
-		log.Printf("WARNING: failed to delete SQS queue: %v", err)
-	} else {
-		log.Println("SQS queue deleted")
+	// Delete the per-instance FIFO queue — only exists in s3/bootstrap mode.
+	if queueCfg != nil {
+		log.Printf("deleting SQS queue %s…", queueCfg.Name)
+		if err := sqsutil.DeleteQueue(context.Background(), queueCfg.URL); err != nil {
+			log.Printf("WARNING: failed to delete SQS queue: %v", err)
+		} else {
+			log.Println("SQS queue deleted")
+		}
 	}
 }
 
@@ -139,4 +156,10 @@ func main() {
 // "local". Supported values:
 //
 //	"local" — generate WarmUpSeedCount records in-process (default)
-//	"s3"    — download a pre-built BadgerDB backup from S3
+//	"s3"    — full bootstrap: S3 restore + SQS FIFO queue + SNS replay
+func seedSource() string {
+	if v := os.Getenv("SEED_SOURCE"); v != "" {
+		return v
+	}
+	return "local"
+}
